@@ -1,53 +1,77 @@
-// Screenshot scenes: each one plays the real rules forward from a fresh
-// world with a fixed seed, steered by the autopilot on both sides, so
-// the frame is what a real match looks like and the same seed always
-// gives the same frame.
-import { PHASE } from './world.js';
-import { ST } from './fighter.js';
+// Deterministic staging for screenshots: same seed, same frame.
+import { IDLE_CTRL } from "./world.js";
 
-const STEP = 1; // world.step is one 60fps frame
+export function readShotParams() {
+  const params = new URLSearchParams(location.search);
+  const shot = params.get("shot");
+  const seedRaw = params.get("seed");
+  const seed = seedRaw === null ? 20261129 : Number(seedRaw) || 20261129;
+  return { shot, seed };
+}
 
-/** Set `world` to the named scene and return which screen to draw. */
-export function stageShot(name, world) {
-  if (name === 'start') return { screen: 'title' };
-  world.startMatch(false);
-  world.cpu = { a: true, b: true };
-  const idle = { left: false, right: false, jump: false, block: false, jab: false, kick: false, special: false, dashLeft: false, dashRight: false };
-  const run = (n) => { for (let i = 0; i < n; i++) world.step(idle, idle); };
-  if (name === 'special') {
-    // Stage a clean projectile flight: fighters far apart, Ash fires an
-    // ember fireball, freeze it mid-stage. Still the game's own rules:
-    // startSpecial + step() run the real projectile.
-    world.startMatch(false);
-    world.cpu = { a: true, b: true };
-    world.a.x = 300; world.b.x = 980;
-    world.a.meter = 100;
-    world.a.facing = 1; world.b.facing = -1;
-    world.a.startSpecial();
-    // The intro lasts 70 frames before fighters update; allow 220.
-    for (let i = 0; i < 220; i++) {
-      world.step(idle, idle);
-      if (world.projectiles.length > 0 && world.projectiles[0].x > 620) break;
-    }
-    return { screen: 'fight' };
+function ctrl(patch) {
+  return { ...IDLE_CTRL, ...patch };
+}
+function press(patch) {
+  const out = ctrl(patch);
+  for (const key of ["jab", "kick", "special", "jump"]) {
+    if (patch[key]) out[key + "Pressed"] = true;
   }
-  if (name === 'end') {
-    // Fight until a round ends in a KO, then hold the banner frame.
-    for (let i = 0; i < 60 * 240; i++) {
-      world.step(idle, idle);
-      if (world.phase === PHASE.ROUND_END && world.winner) break;
-      if (world.phase === PHASE.MATCH_END) break;
-    }
-    run(50);
-    return { screen: 'fight' };
+  return out;
+}
+
+// A little choreography both scenes share: close in, trade blows.
+function scriptFor(frame) {
+  const p1 = ctrl({});
+  const p2 = ctrl({});
+  if (frame < 55) { p1.right = true; p2.left = true; }
+  else if (frame === 55) return [press({ jab: true }), ctrl({})];
+  else if (frame < 70) { /* recover */ }
+  else if (frame === 70) return [ctrl({}), press({ kick: true })];
+  else if (frame < 95) { p1.left = true; }
+  else if (frame === 95) return [press({ kick: true }), ctrl({ block: true })];
+  else if (frame < 130) { p2.block = true; }
+  else if (frame === 130) return [ctrl({}), press({ jab: true })];
+  else if (frame < 160) { p1.right = true; p2.left = true; }
+  return [p1, p2];
+}
+
+function runFrames(world, frames, script) {
+  for (let i = 0; i < frames; i++) world.step(script(i));
+}
+
+export function stageShot(world, shot) {
+  if (!shot || shot === "start") {
+    world.screen = "title";
+    return;
   }
-  // play: a mid-fight exchange — run until a hit lands, then a few frames more.
-  const hp0 = world.a.hp + world.b.hp;
-  for (let i = 0; i < 60 * 30; i++) {
-    world.step(idle, idle);
-    if (world.a.hp + world.b.hp < hp0) break;
-    if (world.phase !== PHASE.FIGHT && world.phase !== PHASE.INTRO) { world.startMatch(false); world.cpu = { a: true, b: true }; }
+  world.startMatch();
+  if (shot === "play") {
+    runFrames(world, 165, (i) => scriptFor(i));
+    return;
   }
-  run(12);
-  return { screen: 'fight' };
+  if (shot === "special") {
+    runFrames(world, 150, (i) => scriptFor(i));
+    // Top up Dawn and fire the bolt so it is mid-flight in the still.
+    world.fighters[0].meter = 90;
+    world.fighters[0].x = 430;
+    world.fighters[1].x = 830;
+    world.step([press({ special: true }), ctrl({})]);
+    for (let i = 0; i < 19; i++) world.step([ctrl({}), ctrl({})]);
+    return;
+  }
+  if (shot === "end") {
+    runFrames(world, 120, (i) => scriptFor(i));
+    const loser = world.fighters[1];
+    loser.health = 0;
+    loser.state = "ko";
+    loser.stateFrame = 4;
+    world.fighters[0].state = "idle";
+    world.wins = [2, 0];
+    world.winner = 0;
+    world.screen = "matchEnd";
+    world.announce = "K.O.!";
+    return;
+  }
+  world.screen = "title";
 }

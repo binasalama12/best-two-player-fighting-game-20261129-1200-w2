@@ -3,16 +3,24 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="description" content="Ember Clash: Dawn Duel — a two-player fighting game for one keyboard: Ash vs Gale, best of 3 rounds.">
-<title>Ember Clash: Dawn Duel — Two-Player Fighting Game</title>
+<title>Ember Clash: Dawn Duel</title>
 <style>
-  html, body { margin: 0; padding: 0; background: #1c0c36; height: 100%; }
-  body { display: flex; align-items: center; justify-content: center; }
-  canvas { width: min(100vw, 177.78vh); height: auto; display: block; background: #1c0c36; }
+  html, body { margin: 0; padding: 0; background: #171017; min-height: 100%; }
+  body { display: flex; align-items: center; justify-content: center; min-height: 100vh; }
+  canvas { display: block; width: min(1280px, 100vw); height: auto; background: #2a1a22; box-shadow: 0 12px 48px rgba(0,0,0,.55); border-radius: 6px; }
 </style>
+<script>
+  window.__errs = [];
+  window.addEventListener('error', function (ev) {
+    window.__errs.push(String(ev.message || ev.error || 'unknown error'));
+  });
+  window.addEventListener('unhandledrejection', function (ev) {
+    window.__errs.push('rejection: ' + String(ev.reason));
+  });
+</script>
 </head>
 <body>
-<canvas id="game" width="1280" height="720" aria-label="Ember Clash: Dawn Duel: a two-player fighting game"></canvas>
-<script type="module" src="./src/main.js"></script>
+<canvas id="stage" width="1280" height="720"></canvas>
+<script type="module" src="src/main.js"></script>
 </body>
 </html>

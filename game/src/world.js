@@ -1,214 +1,185 @@
-// World: the match. Owns both fighters, projectiles, particles,
-// the round timer, best-of-3 rounds, and the autopilot AI that plays
-// either side (CPU opponent, and the deterministic demo for shots).
-// Dawn Duel pass: punchier hitstop, denser hit sparks, a longer-lived
-// projectile trail and an autopilot that dashes in from mid-range.
-import { FIGHTERS, ROUND_TIME, ROUNDS_TO_WIN, FLOOR_Y } from './config.js';
-import { Fighter, ST } from './fighter.js';
-import { mulberry32 } from './rng.js';
-import { sfx } from './audio.js';
+// Match state: fighters, bolts, particles, rounds and screen flow.
+import { FIGHTERS, MOVES, ROUND_SECONDS, FIXED_FPS, WINS_NEEDED, METER_MAX } from "./config.js";
+import { Fighter } from "./fighter.js";
+import { Rng } from "./rng.js";
 
-export const PHASE = { INTRO: 'intro', FIGHT: 'fight', ROUND_END: 'round_end', MATCH_END: 'match_end' };
-export const HITSTOP_JAB = 4;
-export const HITSTOP_KICK = 6;
-export const HITSTOP_PROJECTILE = 5;
+const IDLE_CTRL = { left: false, right: false, jump: false, block: false, jab: false, kick: false, special: false, jabPressed: false, kickPressed: false, specialPressed: false, jumpPressed: false };
 
 export class World {
-  constructor(seed = 1) {
-    this.rng = mulberry32(seed);
-    this.seed = seed;
-    this.a = new Fighter(FIGHTERS[0], 440, 1);
-    this.b = new Fighter(FIGHTERS[1], 840, -1);
-    this.projectiles = [];
+  constructor(seed = 20261129) {
+    this.rng = new Rng(seed);
+    this.screen = "title";
+    this.fighters = FIGHTERS.map((d, i) => new Fighter(d, i));
+    this.bolts = [];
     this.particles = [];
-    this.floaters = []; // damage numbers
-    this.round = 1;
-    this.timer = ROUND_TIME;
-    this.timerTick = 0;
-    this.phase = PHASE.INTRO;
-    this.phaseT = 0;
-    this.winner = null; // fighter of the round just won
-    this.matchWinner = null;
-    this.hitstop = 0;
     this.shake = 0;
-    this.announce = 'ROUND 1';
-    this.cpu = { a: false, b: false }; // which side the AI plays
-    this.pendingShots = []; // {fighter, at}
+    this.frame = 0;
+    this.round = 1;
+    this.wins = [0, 0];
+    this.timerFrames = ROUND_SECONDS * FIXED_FPS;
+    this.stateTimer = 0;
+    this.winner = -1;
+    this.announce = "";
+    this.hitStop = 0;
+    this.events = [];
   }
-  reset(seed = 1) {
-    const cpu = this.cpu;
-    const fresh = new World(seed);
-    fresh.cpu = cpu;
-    Object.assign(this, fresh);
+  resetRound() {
+    this.fighters.forEach((f, i) => { const m = f.meter; f.reset(FIGHTERS[i].startX); f.meter = Math.floor(m / 2); });
+    this.bolts = [];
+    this.particles = [];
+    this.timerFrames = ROUND_SECONDS * FIXED_FPS;
+    this.winner = -1;
+    this.hitStop = 0;
   }
-  startRound() {
-    this.a.reset(440, 1);
-    this.b.reset(840, -1);
-    this.projectiles = []; this.particles = []; this.floaters = [];
-    this.timer = ROUND_TIME; this.timerTick = 0;
-    this.phase = PHASE.INTRO; this.phaseT = 0;
-    this.announce = `ROUND ${this.round}`;
-    this.winner = null; this.hitstop = 0; this.shake = 0;
-    this.pendingShots = [];
+  startMatch() {
+    this.wins = [0, 0];
+    this.round = 1;
+    this.fighters.forEach((f, i) => { f.reset(FIGHTERS[i].startX); f.meter = 0; });
+    this.resetRound();
+    this.fighters.forEach((f) => { f.meter = 0; });
+    this.screen = "fight";
+    this.announce = "Round 1 — Fight!";
+    this.stateTimer = 0;
   }
-  startMatch(cpuB) {
-    this.cpu = { a: false, b: !!cpuB };
-    this.a.roundsWon = 0; this.b.roundsWon = 0;
-    this.round = 1; this.matchWinner = null;
-    this.startRound();
+  timerSeconds() {
+    return Math.max(0, Math.ceil(this.timerFrames / FIXED_FPS));
   }
-  spawnProjectile(f) {
-    const dir = f.facing;
-    this.projectiles.push({
-      x: f.x + dir * 60, y: f.y - 105, vx: dir * f.cfg.special.speed,
-      dmg: f.cfg.special.dmg, owner: f, color: f.cfg.color, r: 16, life: 145,
-    });
-    sfx.special();
-  }
-  addSparks(x, y, color, n, big) {
+  burst(x, y, color, n, spread = 3) {
     for (let i = 0; i < n; i++) {
-      const a = this.rng() * Math.PI * 2;
-      const sp = (big ? 7.5 : 4.5) * (0.5 + this.rng());
-      this.particles.push({ x, y, vx: Math.cos(a) * sp, vy: Math.sin(a) * sp - 1, life: big ? 18 : 11, max: big ? 18 : 11, color, size: big ? 5 : 3 });
+      this.particles.push({
+        x, y,
+        vx: this.rng.range(-spread, spread),
+        vy: this.rng.range(-3.4, 0.6),
+        life: this.rng.int(10, 24),
+        maxLife: 24,
+        color,
+        size: this.rng.range(2, 5),
+      });
     }
   }
-  addFloater(x, y, text, color) {
-    this.floaters.push({ x, y, text, color, life: 44 });
+  dust(x) {
+    this.particles.push({ x, y: 620, vx: this.rng.range(-1, 1), vy: this.rng.range(-1.2, -0.3), life: 16, maxLife: 16, color: "#c9a06a", size: 4 });
   }
-  resolveHit(att, def) {
-    const box = att.attackBox;
-    if (!box || att.hasHit) return;
-    const bb = def.bodyBox;
-    const hit = box.x < bb.x + bb.w && box.x + box.w > bb.x && box.y < bb.y + bb.h && box.y + box.h > bb.y;
-    if (!hit) return;
-    att.hasHit = true;
-    const blocked = def.blockingNow || (def.state === ST.BLOCKSTUN);
-    const cx = def.x - def.facing * 20;
-    def.takeHit(box.dmg, box.kb, blocked);
-    att.meter = Math.min(100, att.meter + 13);
-    this.hitstop = box.kind === 'kick' ? HITSTOP_KICK : HITSTOP_JAB;
-    this.shake = box.kind === 'kick' ? 8 : 4;
-    this.addSparks(cx, box.y + 16, blocked ? '#9fd8ff' : '#ffd23f', blocked ? 8 : 16, box.kind === 'kick');
-    this.addFloater(def.x, def.y - 170, blocked ? 'BLOCK' : `-${box.dmg}`, blocked ? '#9fd8ff' : '#ffffff');
+  endRound(winnerIdx, why) {
+    this.winner = winnerIdx;
+    if (winnerIdx >= 0) this.wins[winnerIdx]++;
+    this.announce = why;
+    this.stateTimer = 0;
+    if (this.wins[0] >= WINS_NEEDED || this.wins[1] >= WINS_NEEDED) this.screen = "matchEnd";
+    else this.screen = "roundEnd";
+    this.events.push("ko");
   }
-  resolveProjectile(p) {
-    const foe = p.owner === this.a ? this.b : this.a;
-    const bb = foe.bodyBox;
-    if (p.x > bb.x - 10 && p.x < bb.x + bb.w + 10 && p.y > bb.y - 10 && p.y < bb.y + bb.h + 10) {
-      const blocked = foe.blockingNow;
-      foe.takeHit(p.dmg, 5, blocked);
-      this.addSparks(p.x, p.y, blocked ? '#9fd8ff' : p.color, 18, true);
-      this.hitstop = HITSTOP_PROJECTILE; this.shake = 7;
-      return true;
-    }
-    return false;
-  }
-  /** Simple autopilot: approach, strike in range, block sometimes, special when far with meter. */
-  autopilot(me, foe) {
-    const dist = Math.abs(foe.x - me.x);
-    const r = this.rng;
-    const inp = { left: false, right: false, jump: false, block: false, jab: false, kick: false, special: false, dashLeft: false, dashRight: false };
-    if (me.state === ST.KO || me.state === ST.WIN) return inp;
-    if (foe.state === ST.JAB || foe.state === ST.KICK || foe.state === ST.SPECIAL) {
-      if (r() < 0.35) { inp.block = true; return inp; }
-    }
-    if (dist > 260) {
-      if (me.meter >= 50 && r() < 0.06) { inp.special = true; return inp; }
-      if (r() < 0.05) { if (foe.x > me.x) inp.dashRight = true; else inp.dashLeft = true; return inp; }
-      if (r() < 0.02) inp.jump = true;
-      if (foe.x > me.x) inp.right = true; else inp.left = true;
-      return inp;
-    }
-    if (dist > 130) {
-      if (foe.x > me.x) inp.right = true; else inp.left = true;
-      if (r() < 0.015) inp.jump = true;
-      return inp;
-    }
-    // In range: pick a move.
-    const roll = r();
-    if (roll < 0.10) inp.jab = true;
-    else if (roll < 0.16) inp.kick = true;
-    else if (roll < 0.19 && me.meter >= 50) inp.special = true;
-    else if (roll < 0.23) inp.block = true;
-    else if (roll < 0.26) inp.jump = true;
-    else if (roll < 0.30) { if (foe.x > me.x) inp.left = true; else inp.right = true; }
-    return inp;
-  }
-  endRound(winner, loser) {
-    winner.roundsWon += 1;
-    winner.state = ST.WIN; winner.t = 0;
-    loser.state = ST.KO; loser.t = 0;
-    this.winner = winner;
-    this.phase = PHASE.ROUND_END; this.phaseT = 0;
-    this.announce = winner.roundsWon >= ROUNDS_TO_WIN ? 'K.O.!' : 'K.O.!';
-    sfx.ko();
-    if (winner.roundsWon >= ROUNDS_TO_WIN) this.matchWinner = winner;
-  }
-  step(inpA, inpB) {
-    this.phaseT += 1;
-    if (this.phase === PHASE.INTRO) {
-      if (this.phaseT === 1) sfx.round();
-      if (this.phaseT > 70) { this.phase = PHASE.FIGHT; this.phaseT = 0; this.announce = 'FIGHT!'; sfx.bell(); }
-      return;
-    }
-    if (this.phase === PHASE.ROUND_END) {
-      if (this.phaseT > 150) {
-        if (this.matchWinner) { this.phase = PHASE.MATCH_END; this.phaseT = 0; }
-        else { this.round += 1; this.startRound(); }
-      }
-      // Let the loser lie and the winner pose; particles settle.
-      this.a.update({ left: false, right: false, jump: false, block: false, jab: false, kick: false, special: false }, this.b);
-      this.b.update({ left: false, right: false, jump: false, block: false, jab: false, kick: false, special: false }, this.a);
-      this.updateParticles();
-      return;
-    }
-    if (this.phase === PHASE.MATCH_END) return;
-    // FIGHT
-    if (this.hitstop > 0) { this.hitstop -= 1; return; }
-    this.timerTick += 1;
-    if (this.timerTick >= 60) { this.timerTick = 0; this.timer -= 1; }
-    const ia = this.cpu.a ? this.autopilot(this.a, this.b) : inpA;
-    const ib = this.cpu.b ? this.autopilot(this.b, this.a) : inpB;
-    this.a.update(ia, this.b);
-    this.b.update(ib, this.a);
-    for (const f of [this.a, this.b]) {
-      if (f.state === ST.SPECIAL && f.t === f.cfg.special.startup) this.spawnProjectile(f);
-    }
-    this.resolveHit(this.a, this.b);
-    this.resolveHit(this.b, this.a);
-    for (let i = this.projectiles.length - 1; i >= 0; i--) {
-      const p = this.projectiles[i];
-      p.x += p.vx; p.life -= 1;
-      this.particles.push({ x: p.x, y: p.y, vx: (this.rng() - 0.5) * 2, vy: -1, life: 9, max: 9, color: p.color, size: 4 });
-      if (this.resolveProjectile(p) || p.life <= 0 || p.x < 20 || p.x > 1260) this.projectiles.splice(i, 1);
-    }
+  step(ctrlPair) {
+    this.frame++;
+    this.events = [];
+    if (this.shake > 0) this.shake *= 0.82;
+    if (this.shake < 0.2) this.shake = 0;
     this.updateParticles();
-    if (this.shake > 0) this.shake -= 1;
-    // Round end by KO or timeout.
-    if (this.a.hp <= 0) this.endRound(this.b, this.a);
-    else if (this.b.hp <= 0) this.endRound(this.a, this.b);
-    else if (this.timer <= 0) {
-      if (this.a.hp === this.b.hp) { // draw: both lose a round pip is unfair; replay the round
-        this.announce = 'DRAW';
-        this.phase = PHASE.ROUND_END; this.phaseT = 0; this.winner = null;
-      } else if (this.a.hp > this.b.hp) this.endRound(this.a, this.b);
-      else this.endRound(this.b, this.a);
+    if (this.screen === "title" || this.screen === "matchEnd") return this.events;
+    if (this.screen === "roundEnd") {
+      this.stateTimer++;
+      // Let the loser settle, then set up the next round.
+      this.fighters.forEach((f) => f.update(IDLE_CTRL, this.fighters[1 - f.index], []));
+      if (this.stateTimer > 150) {
+        this.round++;
+        this.resetRound();
+        this.screen = "fight";
+        this.announce = `Round ${this.round} — Fight!`;
+      }
+      return this.events;
     }
+    // Fight screen.
+    if (this.hitStop > 0) { this.hitStop--; return this.events; }
+    this.timerFrames--;
+    const [a, b] = this.fighters;
+    const evA = [], evB = [];
+    const spawnA = a.update(ctrlPair[0], b, evA);
+    const spawnB = b.update(ctrlPair[1], a, evB);
+    this.events.push(...evA, ...evB);
+    if (spawnA) this.launchBolt(a);
+    if (spawnB) this.launchBolt(b);
+    if (a.state === "walk" && this.frame % 14 === 0) this.dust(a.x);
+    if (b.state === "walk" && this.frame % 14 === 0) this.dust(b.x);
+    this.resolveMelee(a, b);
+    this.resolveMelee(b, a);
+    this.updateBolts();
+    this.separateBodies();
+    if (a.health <= 0 || b.health <= 0) {
+      const w = a.health > 0 ? 0 : b.health > 0 ? 1 : -1;
+      this.endRound(w, w >= 0 ? "K.O.!" : "Double K.O.!");
+    } else if (this.timerFrames <= 0) {
+      const w = a.health === b.health ? -1 : a.health > b.health ? 0 : 1;
+      if (w >= 0) this.fighters[1 - w].state = "ko";
+      this.endRound(w, "Time! Decision");
+    }
+    return this.events;
+  }
+  launchBolt(owner) {
+    this.bolts.push({
+      owner: owner.index,
+      x: owner.x + owner.facing * 46,
+      y: owner.y - 86,
+      vx: owner.facing * 9.5,
+      damage: MOVES.special.damage,
+      life: 90,
+    });
+    this.burst(owner.x + owner.facing * 40, owner.y - 86, owner.def.light, 7, 1.6);
+  }
+  separateBodies() {
+    const [a, b] = this.fighters;
+    const minGap = 52;
+    if (Math.abs(a.y - b.y) < 40 && Math.abs(a.x - b.x) < minGap) {
+      const push = (minGap - Math.abs(a.x - b.x)) / 2 + 0.5;
+      const dir = a.x <= b.x ? -1 : 1;
+      a.x += dir * push; b.x -= dir * push;
+    }
+  }
+  resolveMelee(att, def) {
+    if (att.state !== "attack" || !att.move || att.move === "special" || att.hitDone) return;
+    const box = att.attackBox();
+    if (!box) return;
+    const body = def.bodyBox();
+    const overlap = box.x1 < body.x2 && box.x2 > body.x1 && box.y1 < body.y2 && box.y2 > body.y1;
+    if (!overlap || def.state === "ko") return;
+    att.hitDone = true;
+    const spec = MOVES[att.move];
+    const blocking = def.state === "block" || def.state === "blockstun";
+    const result = def.takeHit(att.move, spec.damage, spec.knockback, att.facing, blocking);
+    att.gainMeter(result.blocked ? 4 : 8);
+    this.hitStop = result.blocked ? 2 : 5;
+    this.shake = result.blocked ? 2.5 : 5.5;
+    const hx = att.facing === 1 ? body.x1 : body.x2;
+    this.burst(hx, (box.y1 + box.y2) / 2, result.blocked ? "#dfe9f2" : "#ffcf6e", result.blocked ? 6 : 11);
+    this.events.push(result.blocked ? "block" : "hit");
+  }
+  updateBolts() {
+    const kept = [];
+    for (const bolt of this.bolts) {
+      bolt.x += bolt.vx;
+      bolt.life--;
+      const target = this.fighters[1 - bolt.owner];
+      const body = target.bodyBox();
+      const hits = target.state !== "ko" && bolt.x > body.x1 && bolt.x < body.x2 && bolt.y > body.y1 && bolt.y < body.y2;
+      if (hits) {
+        const blocking = target.state === "block" || target.state === "blockstun";
+        const result = target.takeHit("bolt", bolt.damage, 6, bolt.vx > 0 ? 1 : -1, blocking);
+        this.fighters[bolt.owner].gainMeter(6);
+        this.hitStop = 4; this.shake = 6;
+        this.burst(bolt.x, bolt.y, "#ffe9a8", 14);
+        this.events.push(result.blocked ? "block" : "hit");
+        continue;
+      }
+      if (bolt.life > 0 && bolt.x > 10 && bolt.x < 1270) kept.push(bolt);
+    }
+    this.bolts = kept;
   }
   updateParticles() {
-    for (let i = this.particles.length - 1; i >= 0; i--) {
-      const p = this.particles[i];
-      p.x += p.vx; p.y += p.vy; p.vy += 0.25; p.life -= 1;
-      if (p.life <= 0) this.particles.splice(i, 1);
+    const kept = [];
+    for (const p of this.particles) {
+      p.x += p.vx; p.y += p.vy; p.vy += 0.18; p.life--;
+      if (p.life > 0) kept.push(p);
     }
-    for (let i = this.floaters.length - 1; i >= 0; i--) {
-      const f = this.floaters[i];
-      f.y -= 1.3; f.life -= 1;
-      if (f.life <= 0) this.floaters.splice(i, 1);
-    }
-    // Ambient embers drifting up over the dojo.
-    if (this.particles.length < 72 && this.rng() < 0.32) {
-      this.particles.push({ x: 60 + this.rng() * 1160, y: FLOOR_Y + 10, vx: (this.rng() - 0.5) * 0.6, vy: -0.5 - this.rng(), life: 120, max: 120, color: '#ff9a3c', size: 2, ember: true });
-    }
+    this.particles = kept;
   }
 }
+export { IDLE_CTRL, METER_MAX };

@@ -1,52 +1,67 @@
-// Synthesized sound effects (WebAudio, no audio files): every sound is
-// an oscillator/noise burst made at run time, so the game loads nothing.
-// Dawn Duel mix pass: jabs snap a little brighter, kicks land lower,
-// and the round bell rings a fraction longer.
-let ctx = null;
-let muted = false;
-export function ensureAudio() {
-  if (!ctx) {
-    try { ctx = new (window.AudioContext || window.webkitAudioContext)(); } catch { ctx = null; }
+// Procedural WebAudio effects: no samples, just oscillators and noise.
+export class SoundBank {
+  constructor() {
+    this.ctx = null;
+    this.master = null;
+    this.muted = false;
+    this.unlocked = false;
   }
-  if (ctx && ctx.state === 'suspended') ctx.resume();
-  return ctx;
+  unlock() {
+    if (this.unlocked) return;
+    this.unlocked = true;
+    try {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) return;
+      this.ctx = new AC();
+      this.master = this.ctx.createGain();
+      this.master.gain.value = 0.32;
+      this.master.connect(this.ctx.destination);
+    } catch {
+      this.ctx = null;
+    }
+  }
+  resume() {
+    this.unlock();
+    if (this.ctx && this.ctx.state === "suspended") this.ctx.resume();
+  }
+  toggleMute() {
+    this.muted = !this.muted;
+    if (this.master) this.master.gain.value = this.muted ? 0 : 0.32;
+    return this.muted;
+  }
+  tone(freq, dur, type = "square", vol = 0.5, slide = 0) {
+    if (!this.ctx || this.muted) return;
+    const t = this.ctx.currentTime;
+    const osc = this.ctx.createOscillator();
+    const gain = this.ctx.createGain();
+    osc.type = type;
+    osc.frequency.setValueAtTime(freq, t);
+    if (slide) osc.frequency.exponentialRampToValueAtTime(Math.max(30, freq + slide), t + dur);
+    gain.gain.setValueAtTime(vol, t);
+    gain.gain.exponentialRampToValueAtTime(0.001, t + dur);
+    osc.connect(gain); gain.connect(this.master);
+    osc.start(t); osc.stop(t + dur);
+  }
+  noise(dur, vol = 0.4) {
+    if (!this.ctx || this.muted) return;
+    const len = Math.max(1, Math.floor(this.ctx.sampleRate * dur));
+    const buf = this.ctx.createBuffer(1, len, this.ctx.sampleRate);
+    const data = buf.getChannelData(0);
+    for (let i = 0; i < len; i++) data[i] = (Math.random() * 2 - 1) * (1 - i / len);
+    const src = this.ctx.createBufferSource();
+    src.buffer = buf;
+    const gain = this.ctx.createGain();
+    gain.gain.value = vol;
+    src.connect(gain); gain.connect(this.master);
+    src.start();
+  }
+  hit() { this.noise(0.09, 0.5); this.tone(180, 0.08, "square", 0.35, -90); }
+  block() { this.tone(320, 0.07, "triangle", 0.4, -60); this.noise(0.05, 0.2); }
+  jump() { this.tone(280, 0.14, "sine", 0.3, 260); }
+  whiff() { this.noise(0.06, 0.14); }
+  special() { this.tone(520, 0.22, "sawtooth", 0.35, 420); }
+  ko() { this.tone(140, 0.55, "sawtooth", 0.55, -100); this.noise(0.4, 0.45); }
+  count() { this.tone(660, 0.09, "square", 0.3); }
+  land() { this.noise(0.05, 0.18); }
+  bell() { this.tone(880, 0.3, "sine", 0.4, -120); }
 }
-export function toggleMute() { muted = !muted; return muted; }
-export function isMuted() { return muted; }
-function tone(freq, dur, type, vol, slideTo) {
-  if (muted || !ctx) return;
-  const t0 = ctx.currentTime;
-  const o = ctx.createOscillator();
-  const g = ctx.createGain();
-  o.type = type; o.frequency.setValueAtTime(freq, t0);
-  if (slideTo) o.frequency.exponentialRampToValueAtTime(Math.max(20, slideTo), t0 + dur);
-  g.gain.setValueAtTime(vol, t0);
-  g.gain.exponentialRampToValueAtTime(0.001, t0 + dur);
-  o.connect(g); g.connect(ctx.destination);
-  o.start(t0); o.stop(t0 + dur + 0.02);
-}
-function noise(dur, vol, low) {
-  if (muted || !ctx) return;
-  const t0 = ctx.currentTime;
-  const len = Math.floor(ctx.sampleRate * dur);
-  const buf = ctx.createBuffer(1, len, ctx.sampleRate);
-  const d = buf.getChannelData(0);
-  for (let i = 0; i < len; i++) d[i] = (Math.random() * 2 - 1) * (1 - i / len);
-  const src = ctx.createBufferSource(); src.buffer = buf;
-  const f = ctx.createBiquadFilter(); f.type = 'lowpass'; f.frequency.value = low || 1200;
-  const g = ctx.createGain(); g.gain.value = vol;
-  src.connect(f); f.connect(g); g.connect(ctx.destination);
-  src.start(t0);
-}
-export const sfx = {
-  jab() { noise(0.06, 0.55, 2100); tone(195, 0.08, 'square', 0.26, 95); },
-  kick() { noise(0.13, 0.65, 820); tone(110, 0.15, 'square', 0.32, 45); },
-  block() { tone(440, 0.06, 'triangle', 0.3, 310); noise(0.05, 0.28, 3200); },
-  jump() { tone(290, 0.12, 'sine', 0.18, 540); },
-  special() { noise(0.38, 0.42, 2600); tone(620, 0.32, 'sawtooth', 0.16, 170); },
-  ko() { noise(0.55, 0.85, 480); tone(88, 0.55, 'sine', 0.5, 28); },
-  bell() { tone(880, 0.6, 'sine', 0.3); tone(1320, 0.5, 'sine', 0.18); },
-  round() { tone(660, 0.25, 'triangle', 0.3); tone(990, 0.32, 'triangle', 0.25); },
-  select() { tone(560, 0.08, 'triangle', 0.25, 820); },
-  dash() { noise(0.09, 0.22, 1600); },
-};
